@@ -29,6 +29,12 @@ SESSION.headers.update({
 # MI_INDEX 可用起始日
 MI_INDEX_START = "2004-02-11"
 
+# 類股價格指數（電金比＝電子工業類 ÷ 金融保險類）：只存近期，供台指期面板在 FinLab 晚上才上架前補當天
+# （2026-11-30 加；面板只拿它補 FinLab 缺的尾端、先與 FinLab 重疊日對帳）。名稱比對要完全相符：
+# 2019-04-29 電子類指數改名電子工業類指數過，若再改名會抓不到 → 印 WARN、不寫該日、面板退回 FinLab。
+SECTOR_START = "2026-07-01"
+SECTOR_NAMES = {"taiex": "發行量加權股價指數", "elec": "電子工業類指數", "fin": "金融保險類指數"}
+
 
 # ---------- 資料庫 ----------
 
@@ -57,6 +63,15 @@ def init_db():
             trading_volume   REAL,
             trading_value    REAL,
             transactions     INTEGER,
+            updated_at TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS twse_sector_index (
+            date       TEXT PRIMARY KEY,
+            taiex      REAL,
+            elec       REAL,
+            fin        REAL,
             updated_at TEXT
         )
     """)
@@ -305,6 +320,61 @@ def crawl_twse(conn, start_year=2000):
     return ohlc_count
 
 
+# ---------- TWSE 類股價格指數（電金比用）----------
+
+def fetch_twse_sector(date_str):
+    """MI_INDEX type=IND：當日「價格指數(臺灣證券交易所)」表的加權指數、電子工業類、金融保險類收盤。
+    date_str: YYYY-MM-DD；還沒公布／休市 → None；名稱缺任何一個 → 例外（呼叫端印 WARN）。"""
+    url = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
+    d = api_get_json(url, {"date": date_str.replace("-", ""), "response": "json", "type": "IND"},
+                     waits=(10, 30))
+    if not d or d.get("stat") != "OK" or d.get("date") != date_str.replace("-", ""):
+        return None
+    vals = {}
+    for tb in d.get("tables", []):
+        if "價格指數(臺灣證券交易所)" not in (tb.get("title") or ""):
+            continue
+        for row in tb.get("data") or []:
+            name = str(row[0]).strip()
+            for k, want in SECTOR_NAMES.items():
+                if name == want:
+                    vals[k] = parse_number(row[1])
+    if not vals:
+        return None
+    missing = [SECTOR_NAMES[k] for k in SECTOR_NAMES if vals.get(k) is None]
+    if missing:
+        raise ValueError(f"missing {missing}")
+    return vals
+
+
+def crawl_twse_sector(conn):
+    """逐日補 twse_sector_index：twse_index 有的交易日（SECTOR_START 起）而本表還沒有的。"""
+    dates = [r[0] for r in conn.execute(
+        """SELECT date FROM twse_index
+           WHERE date >= ? AND date NOT IN (SELECT date FROM twse_sector_index)
+           ORDER BY date""", (SECTOR_START,)
+    ).fetchall()]
+    print(f"  Sector index: {len(dates)} days to update")
+    n = 0
+    for i, d in enumerate(dates):
+        try:
+            v = fetch_twse_sector(d)
+            if v:
+                conn.execute(
+                    "INSERT OR REPLACE INTO twse_sector_index (date, taiex, elec, fin, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (d, v["taiex"], v["elec"], v["fin"], datetime.now().isoformat()))
+                conn.commit()
+                n += 1
+            else:
+                print(f"\n  [INFO] sector index {d}: no data (not published yet or throttled) - retried next run")
+        except Exception as e:
+            print(f"\n  [WARN] sector index {d} error: {e}")
+        if i < len(dates) - 1:
+            time.sleep(3)
+    print(f"  Sector index done: {n} rows")
+    return n
+
+
 # ---------- TPEx 櫃買指數 ----------
 
 def fetch_tpex_ohlc(year, month):
@@ -431,11 +501,18 @@ def main():
 
     conn = init_db()
 
-    print("[1/2] TWSE (weighted index)...")
+    print("[1/3] TWSE (weighted index)...")
     crawl_twse(conn)
     print()
 
-    print("[2/2] TPEx (OTC index)...")
+    print("[2/3] TWSE sector index (elec / fin)...")
+    try:                                    # 失敗隔離：不影響櫃買與後續爬蟲
+        crawl_twse_sector(conn)
+    except Exception as e:
+        print(f"  [WARN] sector index step failed: {e}")
+    print()
+
+    print("[3/3] TPEx (OTC index)...")
     crawl_tpex(conn)
     print()
 
